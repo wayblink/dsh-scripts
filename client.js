@@ -361,6 +361,16 @@ window.__ModuleLoader__.load({
       }
       .ds-newgroup input:focus { border-color: var(--dsw-alias-accent, #4d6bfe); }
       .ds-group-head.ds-dragging, .ds-row.ds-dragging { opacity: .45; }
+      .ds-drag-ghost {
+        position: fixed; z-index: 1300; pointer-events: none;
+        padding: 2px 8px; border-radius: 6px; font-size: 11px; line-height: 16px;
+        background: var(--dsw-alias-bg-layer-1, #fff);
+        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.16));
+        box-shadow: var(--dsw-shadow-lv2, 0 2px 8px rgba(0,0,0,.18));
+        color: var(--dsw-alias-label-primary, currentColor);
+        max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        transform: translate(10px, 10px);
+      }
       .ds-group-head.ds-dragover {
         background: var(--dsw-alias-accent-soft, rgba(77,107,254,.15));
         outline: 1px dashed var(--dsw-alias-accent, #4d6bfe);
@@ -533,7 +543,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /** The library list: ordered group sections, new-group row, drag & drop. */
+    /** The library list: ordered group sections, new-group row, pointer drag & drop. */
     function ListPane({
       loaded,
       scripts,
@@ -550,10 +560,14 @@ window.__ModuleLoader__.load({
       t,
     }) {
       const [groupName, setGroupName] = useState("");
-      const [dragging, setDragging] = useState(null);
-      const [dropTarget, setDropTarget] = useState(null);
-      const draggedRef = useRef(null);
+      const [ghost, setGhost] = useState(null);
+      const [overGroup, setOverGroup] = useState(null);
+      /** One in-flight drag: {kind, id?, name?, label, startX, startY, active, over}. */
+      const dragRef = useRef(null);
       const suppressClickRef = useRef(false);
+      /** Latest callbacks, so the window listeners subscribe once. */
+      const handlersRef = useRef({ onReorderGroup, onMoveScript });
+      handlersRef.current = { onReorderGroup, onMoveScript };
 
       /** Named groups in library order, plus any group only a script knows. */
       const ordered = useMemo(() => {
@@ -574,6 +588,67 @@ window.__ModuleLoader__.load({
         return map;
       }, [scripts]);
 
+      // Pointer-based dragging: HTML5 dnd (`draggable` + dragstart/drop) proved
+      // unreliable inside the DSH sidebar, so the panel tracks pointer events
+      // itself and resolves the drop target with elementFromPoint.
+      useEffect(() => {
+        const onMove = (event) => {
+          const drag = dragRef.current;
+          if (drag === null) return;
+          if (!drag.active) {
+            const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+            if (distance < 5) return;
+            drag.active = true;
+            suppressClickRef.current = true;
+            reportClientEvent({ kind: "drag", message: "active", label: drag.label });
+          }
+          event.preventDefault();
+          const element = typeof document.elementFromPoint === "function" ? document.elementFromPoint(event.clientX, event.clientY) : null;
+          const title = element !== null && typeof element.closest === "function" ? element.closest("[data-ds-group]") : null;
+          const name = title === null ? null : title.getAttribute("data-ds-group");
+          drag.over = name;
+          drag.x = event.clientX;
+          drag.y = event.clientY;
+          setOverGroup(name);
+          setGhost({ x: event.clientX, y: event.clientY, label: drag.label });
+        };
+        const onUp = () => {
+          const drag = dragRef.current;
+          dragRef.current = null;
+          setGhost(null);
+          setOverGroup(null);
+          if (drag === null) return;
+          if (!drag.active) return;
+          setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 80);
+          const target = drag.over;
+          reportClientEvent({ kind: "drag", message: "drop", label: drag.label, target, active: drag.active });
+          if (target === null) return;
+          if (drag.kind === "group") {
+            if (target !== "" && target !== drag.name) handlersRef.current.onReorderGroup(drag.name, target);
+          } else if (drag.kind === "script") {
+            handlersRef.current.onMoveScript(drag.id, target);
+          }
+        };
+        const onCancel = (event) => {
+          if (event.key !== "Escape") return;
+          dragRef.current = null;
+          setGhost(null);
+          setOverGroup(null);
+        };
+        window.addEventListener("pointermove", onMove, true);
+        window.addEventListener("pointerup", onUp, true);
+        window.addEventListener("pointercancel", onUp, true);
+        window.addEventListener("keydown", onCancel, true);
+        return () => {
+          window.removeEventListener("pointermove", onMove, true);
+          window.removeEventListener("pointerup", onUp, true);
+          window.removeEventListener("pointercancel", onUp, true);
+          window.removeEventListener("keydown", onCancel, true);
+        };
+      }, []);
+
       if (!loaded) {
         return h("div", { className: "ds-list" }, h("div", { className: "ds-empty" }, t("loading")));
       }
@@ -586,55 +661,29 @@ window.__ModuleLoader__.load({
         if (created) setGroupName("");
       };
 
-      const startDrag = (payload) => (event) => {
-        draggedRef.current = payload;
-        suppressClickRef.current = true;
-        setDragging(payload);
-        try {
-          event.dataTransfer.effectAllowed = "move";
-          event.dataTransfer.setData("text/plain", payload.kind);
-        } catch {
-          // dataTransfer is unavailable in some synthetic events
-        }
-      };
-
-      const endDrag = () => {
-        draggedRef.current = null;
-        setDragging(null);
-        setDropTarget(null);
-        // A click fires right after a drag in some browsers; ignore it.
-        setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 60);
-      };
-
-      const overGroup = (name) => (event) => {
-        if (draggedRef.current === null || name === "") return;
-        event.preventDefault();
-        setDropTarget(name);
-      };
-
-      const dropOnGroup = (name) => (event) => {
-        event.preventDefault();
-        const payload = draggedRef.current;
-        endDrag();
-        if (payload === null || name === "") return;
-        if (payload.kind === "group") onReorderGroup(payload.name, name);
-        else onMoveScript(payload.id, name);
+      /** Arm a drag; it only becomes active once the pointer moves 5 px. */
+      const beginDrag = (payload) => (event) => {
+        if (typeof event.button === "number" && event.button !== 0) return;
+        dragRef.current = {
+          ...payload,
+          startX: event.clientX,
+          startY: event.clientY,
+          x: event.clientX,
+          y: event.clientY,
+          active: false,
+          over: null,
+        };
       };
 
       const renderRow = (script) => {
         const run = runs[script.id];
-        const isDragging = dragging !== null && dragging.kind === "script" && dragging.id === script.id;
         return h(
           "button",
           {
             type: "button",
             key: script.id,
-            className: `ds-row${script.id === selectedId ? " selected" : ""}${isDragging ? " ds-dragging" : ""}`,
-            draggable: true,
-            onDragStart: startDrag({ kind: "script", id: script.id }),
-            onDragEnd: endDrag,
+            className: `ds-row${script.id === selectedId ? " selected" : ""}`,
+            onPointerDown: beginDrag({ kind: "script", id: script.id, label: script.name }),
             onClick: () => {
               if (!suppressClickRef.current) onSelect(script.id);
             },
@@ -652,20 +701,18 @@ window.__ModuleLoader__.load({
 
       const renderGroupHead = (group, count, collapsedState) => {
         const canDrag = group !== "";
-        const isDragging = dragging !== null && dragging.kind === "group" && dragging.name === group;
         return h(
           "div",
           {
-            className: `ds-group-head${isDragging ? " ds-dragging" : ""}${dropTarget === group ? " ds-dragover" : ""}`,
+            className: `ds-group-head${overGroup === group ? " ds-dragover" : ""}`,
             role: "button",
             tabIndex: 0,
             "aria-expanded": !collapsedState,
-            draggable: canDrag,
-            onDragStart: canDrag ? startDrag({ kind: "group", name: group }) : undefined,
-            onDragEnd: endDrag,
-            onDragOver: overGroup(group),
-            onDrop: dropOnGroup(group),
-            onClick: () => onToggleGroup(group),
+            "data-ds-group": group,
+            onPointerDown: canDrag ? beginDrag({ kind: "group", name: group, label: group }) : undefined,
+            onClick: () => {
+              if (!suppressClickRef.current) onToggleGroup(group);
+            },
             onKeyDown: (event) => {
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
@@ -713,6 +760,13 @@ window.__ModuleLoader__.load({
               { className: "ds-group", key: "__ungrouped" },
               renderGroupHead("", ungrouped.length, collapsed.has("")),
               collapsed.has("") ? null : ungrouped.map(renderRow),
+            ),
+        ghost === null
+          ? null
+          : h(
+              "div",
+              { className: "ds-drag-ghost", style: { left: `${ghost.x}px`, top: `${ghost.y}px` } },
+              ghost.label,
             ),
       );
     }
