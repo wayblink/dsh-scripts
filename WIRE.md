@@ -67,7 +67,9 @@ Body is one JSON object with `op`:
 | `{ "op": "importLegacy" }` | `{ "imported": number, "scripts": Script[] }` |
 
 - `start` on an already-running script is a no-op that returns the live run.
-- `stop` on a script that is not running returns the last run (or 400 when none).
+- `stop` is asynchronous: it signals the process group and returns the run still
+  marked `running`; the client polls `state` until the run settles. `stop` on a
+  script that is not running returns the last run (or 400 when none).
 - Errors: `400 { "error": "<code>", "message": "<human text>" }`, e.g. `invalid_json`,
   `not_found`, `empty_command`, `no_run`, `too_large`. `500` for internal failures.
 
