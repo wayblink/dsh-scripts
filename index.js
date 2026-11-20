@@ -313,7 +313,6 @@ export function apply(ctx) {
         properties: {
           action: {
             type: 'string',
-            required: true,
             enum: ['list', 'get', 'create', 'update', 'delete', 'start', 'stop', 'restart', 'logs'],
             description: 'The operation.',
           },
@@ -333,6 +332,10 @@ export function apply(ctx) {
           },
           tail: { type: 'integer', description: 'With action=logs: bytes of the tail to return (default 20000).' },
         },
+        // `required` is a JSON Schema array of property names, not a flag — a
+        // per-property `required: true` is rejected outright by the gateway
+        // (deepseek-v4.1-flash is strict: "true is not of type array").
+        required: ['action'],
       },
       output: {
         // `text` carries the action payload as JSON: one fixed shape keeps the
