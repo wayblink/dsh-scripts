@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Scripts — services and tasks",
+    "description": "Run local scripts from the right sidebar: services get a status light plus start/stop/restart, tasks run once and keep their exit code and log. Processes stop when DSH quits.",
+    "detail": "docs/DETAIL.md"
+  }
+}

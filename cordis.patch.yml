@@ -1,0 +1,6 @@
+# dsh-scripts: one Host row serving <DSH_HOME>/dsh-scripts.json and the live
+# process supervisor, plus one right-Sidebar tab (client.js) that talks to it.
+- insert:
+    - id: dsh-scripts
+      name: 'dsh-scripts'
+      config: {}
