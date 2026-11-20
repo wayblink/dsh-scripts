@@ -306,7 +306,7 @@ export function apply(ctx) {
     return {
       name: 'script_manager',
       description:
-        'Manage dsh-scripts: scripts shown in the Web right sidebar, split into long-lived "service" entries (status light, start/stop/restart) and one-off "task" entries (run once, keep exit code and log). Use action=list to see them before acting; create/update/delete/start/stop/restart as the user asks. Logs are the tail of the run output. Load the scripts skill only when you need the detailed field reference.',
+        'Manage dsh-scripts: scripts shown in the Web right sidebar, split into long-lived "service" entries (status light, start/stop/restart) and one-off "task" entries (run once, keep exit code and log). Use action=list to see them before acting; create/update/delete/start/stop/restart as the user asks. action=logs returns the tail of that run output; kind="service" entries are long-lived (start/stop/restart), kind="task" entries run once and keep their exit code.',
       parameters: {
         type: 'object',
         additionalProperties: false,
