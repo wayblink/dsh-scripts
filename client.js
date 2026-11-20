@@ -1,17 +1,1082 @@
 /**
- * Browser half of dsh-scripts (placeholder).
+ * Browser half of dsh-scripts.
  *
- * The right-Sidebar tab is implemented by the client-side work on branch
- * card/3175-client; this file only keeps the module shape loadable until the
- * real panel lands.
+ * One right-Sidebar tab ("脚本" / "Scripts") over the Host routes described in
+ * WIRE.md. The tab is a master→detail view because the sidebar is often only
+ * 320–480 px wide: the list (grouped library) and the detail (form + actions +
+ * log) are two screens when narrow, two columns when the pane is at least
+ * 640 px. That mirrors the Dozo Scripts page the user asked for, without
+ * assuming a full page.
+ *
+ * Everything here is hand-written: React comes from the module table, there is
+ * no build step and no third-party import. Styles are one injected <style>
+ * element using DSH theme tokens, so light/dark follow the host.
  */
+
 window.__ModuleLoader__.load({
   id: "dsh-scripts",
   factory(require) {
     const React = require("react");
+    const h = React.createElement;
+    const { useCallback, useEffect, useMemo, useRef, useState } = React;
+
+    const NS = "dsh-scripts";
+    const TAB_KIND = "dsh-scripts";
+    const TAB_ID = "dsh-scripts/panel";
+    const BASE = "/api/dsh-scripts";
+    const POLL_STATE_MS = 1500;
+    const POLL_LOG_MS = 1000;
+    const TWO_COLUMN_MIN_WIDTH = 640;
+
+    // ---------------------------------------------------------------- locale
+
+    const DICTS = {
+      zh: {
+        tabTitle: "脚本",
+        guideTitle: "脚本",
+        guideDescription: "服务与任务：服务有状态灯与启停，任务跑一次并保留退出码和日志。",
+        newScript: "新建",
+        back: "返回",
+        name: "名称",
+        kind: "类型",
+        group: "分组",
+        cwd: "工作目录",
+        env: "环境变量",
+        command: "命令",
+        envHint: "每行一个 KEY=VALUE",
+        cwdHint: "留空 = DSH 主目录",
+        service: "服务",
+        task: "任务",
+        start: "启动",
+        stop: "停止",
+        restart: "重启",
+        run: "运行",
+        save: "保存",
+        copy: "复制",
+        copyLog: "复制日志",
+        copied: "已复制",
+        delete: "删除",
+        confirmDelete: "确认删除",
+        cancel: "取消",
+        statusRunning: "运行中",
+        statusSucceeded: "成功",
+        statusFailed: "失败",
+        statusStopped: "已停止",
+        statusCanceled: "已取消",
+        never: "未运行",
+        exitCode: "exit {code}",
+        logTitle: "日志",
+        logEmpty: "还没有运行记录",
+        loadingLog: "加载日志…",
+        emptyList: "还没有脚本。点右上角「新建」创建第一个服务或任务。",
+        selectOne: "从左边选一个脚本，或新建一个。",
+        loadFailed: "加载失败：{message}",
+        retry: "重试",
+        requiredFields: "名称和命令都是必填项",
+        duplicateName: "同分组下已有同名脚本",
+        saveFirst: "先保存再运行",
+        runningHint: "运行中…",
+        deleted: "已删除",
+        saved: "已保存",
+        started: "已启动",
+        stopped: "已停止",
+        nothingToShow: "暂无",
+        ungrouped: "未分组",
+        lastRun: "上次运行",
+        uptime: "已运行 {duration}",
+        took: "耗时 {duration}",
+      },
+      en: {
+        tabTitle: "Scripts",
+        guideTitle: "Scripts",
+        guideDescription: "Services with status lights and start/stop, and one-off tasks that keep their exit code and log.",
+        newScript: "New",
+        back: "Back",
+        name: "Name",
+        kind: "Type",
+        group: "Group",
+        cwd: "Working directory",
+        env: "Environment",
+        command: "Command",
+        envHint: "One KEY=VALUE per line",
+        cwdHint: "Empty = DSH home directory",
+        service: "Service",
+        task: "Task",
+        start: "Start",
+        stop: "Stop",
+        restart: "Restart",
+        run: "Run",
+        save: "Save",
+        copy: "Copy",
+        copyLog: "Copy log",
+        copied: "Copied",
+        delete: "Delete",
+        confirmDelete: "Confirm delete",
+        cancel: "Cancel",
+        statusRunning: "Running",
+        statusSucceeded: "Succeeded",
+        statusFailed: "Failed",
+        statusStopped: "Stopped",
+        statusCanceled: "Canceled",
+        never: "Never ran",
+        exitCode: "exit {code}",
+        logTitle: "Log",
+        logEmpty: "No run yet",
+        loadingLog: "Loading log…",
+        emptyList: "No scripts yet. Create the first service or task from “New”.",
+        selectOne: "Pick a script on the left, or create one.",
+        loadFailed: "Load failed: {message}",
+        retry: "Retry",
+        requiredFields: "Name and command are required",
+        duplicateName: "A script with this name already exists in this group",
+        saveFirst: "Save it before running",
+        runningHint: "Running…",
+        deleted: "Deleted",
+        saved: "Saved",
+        started: "Started",
+        stopped: "Stopped",
+        nothingToShow: "—",
+        ungrouped: "Ungrouped",
+        lastRun: "Last run",
+        uptime: "Running for {duration}",
+        took: "Took {duration}",
+      },
+    };
+
+    /** Latest bound translator; replaced when the host locale changes. */
+    let translate = (key) => key;
+    /** Components that re-render when the locale changes. */
+    const localeListeners = new Set();
+
+    function useT() {
+      const [, force] = useState(0);
+      useEffect(() => {
+        const listener = () => force((value) => value + 1);
+        localeListeners.add(listener);
+        return () => {
+          localeListeners.delete(listener);
+        };
+      }, []);
+      return translate;
+    }
+
+    /** `t("exitCode", { code: 7 })` → "exit 7". */
+    function fill(template, values) {
+      return String(template).replace(/\{(\w+)\}/g, (whole, key) =>
+        Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : whole,
+      );
+    }
+
+    // ------------------------------------------------------------------- api
+
+    async function readJson(path) {
+      const response = await fetch(path, { cache: "no-store", credentials: "same-origin" });
+      if (!response.ok) throw await httpError(response);
+      return response.json();
+    }
+
+    async function httpError(response) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const body = await response.json();
+        message = body.message || body.error || message;
+      } catch {
+        // non-JSON error body: keep the status line
+      }
+      return new Error(message);
+    }
+
+    function readState() {
+      return readJson(`${BASE}/state`);
+    }
+
+    async function postAction(payload) {
+      const response = await fetch(`${BASE}/action`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-dsh-scripts-write": "1" },
+        credentials: "same-origin",
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) throw await httpError(response);
+      return response.json();
+    }
+
+    async function readLog(scriptId, runId) {
+      const query = new URLSearchParams({ id: scriptId, tail: "20000" });
+      if (typeof runId === "string" && runId !== "") query.set("run", runId);
+      const response = await fetch(`${BASE}/logs?${query.toString()}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) throw await httpError(response);
+      return response.text();
+    }
+
+    // -------------------------------------------------------------- formatting
+
+    function messageOf(error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+
+    /** "3.2s", "2m 05s", "1h 03m". */
+    function formatDuration(ms) {
+      const total = Math.max(0, Math.floor(Number(ms) || 0) / 1000);
+      if (total < 10) return `${total.toFixed(1)}s`;
+      if (total < 60) return `${Math.floor(total)}s`;
+      const minutes = Math.floor(total / 60);
+      const seconds = Math.floor(total % 60);
+      if (minutes < 60) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+      const hours = Math.floor(minutes / 60);
+      return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+    }
+
+    /** Seconds the run has been (or was) alive. */
+    function runDuration(run, now) {
+      if (run === null || run === undefined) return 0;
+      const end = run.endedAt === null ? now : run.endedAt;
+      return Math.max(0, end - run.startedAt);
+    }
+
+    /** Status → CSS tone suffix. */
+    function toneOf(status, kind) {
+      if (status === "running") return kind === "task" ? "warn" : "ok";
+      if (status === "failed") return "err";
+      if (status === "succeeded") return "ok";
+      return "muted";
+    }
+
+    /** One-line hint shown at the right end of a list row. */
+    function rowHint(t, run, kind, now) {
+      if (run === null || run === undefined) return t("nothingToShow");
+      if (run.status === "running") return formatDuration(runDuration(run, now));
+      if (run.exitCode !== null && run.exitCode !== undefined && run.exitCode !== 0) {
+        return fill(t("exitCode"), { code: run.exitCode });
+      }
+      return formatDuration(runDuration(run, now));
+    }
+
+    /** Status pill text: state + duration + exit code. */
+    function runSummary(t, run, kind, now) {
+      if (run === null || run === undefined) return t("never");
+      const parts = [t(`status${run.status[0].toUpperCase()}${run.status.slice(1)}`)];
+      if (run.status === "running") {
+        parts.push(formatDuration(runDuration(run, now)));
+      } else {
+        if (run.exitCode !== null && run.exitCode !== undefined) {
+          parts.push(fill(t("exitCode"), { code: run.exitCode }));
+        }
+        parts.push(formatDuration(runDuration(run, now)));
+      }
+      return parts.join(" · ");
+    }
+
+    // --------------------------------------------------------------- drafting
+
+    function emptyDraft() {
+      return { name: "", kind: "service", group: "", cwd: "", envText: "", command: "" };
+    }
+
+    function toDraft(script) {
+      return {
+        name: script.name,
+        kind: script.kind,
+        group: script.group,
+        cwd: script.cwd,
+        envText: Object.entries(script.env)
+          .map(([key, value]) => `${key}=${value}`)
+          .join("\n"),
+        command: script.command,
+      };
+    }
+
+    /** `KEY=VALUE` lines → object; blank lines and `#` comments are ignored. */
+    function parseEnv(text) {
+      const env = {};
+      for (const line of String(text).split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed === "" || trimmed.startsWith("#")) continue;
+        const index = trimmed.indexOf("=");
+        if (index <= 0) continue;
+        const key = trimmed.slice(0, index).trim();
+        if (key === "") continue;
+        env[key] = trimmed.slice(index + 1);
+      }
+      return env;
+    }
+
+    function draftPayload(draft) {
+      return {
+        name: draft.name.trim(),
+        kind: draft.kind,
+        group: draft.group.trim(),
+        cwd: draft.cwd.trim(),
+        env: parseEnv(draft.envText),
+        command: draft.command,
+      };
+    }
+
+    // ------------------------------------------------------------------ styles
+
+    const CSS = `
+      .ds-root {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        min-height: 0;
+        color: var(--dsw-alias-label-primary, currentColor);
+        background: var(--dsw-alias-bg-layer-1, transparent);
+        font-size: 12px;
+        line-height: 18px;
+      }
+      .ds-root *, .ds-root *::before, .ds-root *::after { box-sizing: border-box; }
+      .ds-head {
+        display: flex; align-items: center; gap: 8px;
+        padding: 10px 12px; flex: none;
+        border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.08));
+      }
+      .ds-title { font-size: 13px; font-weight: 600; flex: 1; min-width: 0;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ds-body { display: flex; flex: 1; min-height: 0; }
+      .ds-body > .ds-list { flex: 1 1 auto; min-width: 0; }
+      .ds-body.ds-two-column > .ds-list { flex: 0 0 240px; border-right: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.08)); }
+      .ds-body.ds-two-column > .ds-detail { flex: 1 1 auto; min-width: 0; }
+      .ds-list { overflow-y: auto; padding: 6px; min-height: 0; }
+      .ds-list::-webkit-scrollbar { width: 8px; }
+      .ds-list::-webkit-scrollbar-thumb { background: var(--dsw-alias-scrollbar-bg-l2, rgba(0,0,0,.15)); border-radius: 4px; }
+
+      .ds-group { margin-bottom: 4px; }
+      .ds-group-head {
+        display: flex; align-items: center; gap: 6px; width: 100%;
+        padding: 5px 8px; border: 0; background: transparent; cursor: pointer;
+        color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45));
+        font-size: 11px; letter-spacing: .04em; text-transform: uppercase;
+        border-radius: 6px; text-align: left;
+      }
+      .ds-group-head:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
+      .ds-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ds-group-count { color: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); }
+      .ds-chevron { display: inline-flex; transition: transform .12s ease-out; }
+      .ds-chevron.collapsed { transform: rotate(-90deg); }
+
+      .ds-row {
+        display: flex; align-items: center; gap: 8px; width: 100%;
+        padding: 6px 8px; border: 0; border-radius: 8px; background: transparent;
+        color: inherit; text-align: left; cursor: pointer; font: inherit;
+      }
+      .ds-row:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
+      .ds-row.selected { background: var(--dsw-alias-interactive-bg-active, rgba(0,0,0,.08)); }
+      .ds-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+      .ds-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ds-row-meta { font-size: 10px; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
+      .ds-row-hint { flex: none; font-size: 10px; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); font-variant-numeric: tabular-nums; }
+
+      .ds-dot {
+        flex: none; width: 7px; height: 7px; border-radius: 50%;
+        background: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3));
+      }
+      .ds-dot.ok { background: var(--dsw-alias-state-success-primary, #2f9e5e); color: var(--dsw-alias-state-success-primary, #2f9e5e); }
+      .ds-dot.err { background: var(--dsw-alias-state-error-primary, #d64545); color: var(--dsw-alias-state-error-primary, #d64545); }
+      .ds-dot.warn { background: var(--dsw-alias-state-warn-primary, #c98a1c); color: var(--dsw-alias-state-warn-primary, #c98a1c); }
+      .ds-dot.muted { background: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); color: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); }
+      .ds-dot.ds-pulse { animation: ds-pulse 1.6s ease-out infinite; }
+      @keyframes ds-pulse {
+        0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 35%, transparent); }
+        70% { box-shadow: 0 0 0 5px transparent; }
+        100% { box-shadow: 0 0 0 0 transparent; }
+      }
+      @media (prefers-reduced-motion: reduce) { .ds-dot.ds-pulse { animation: none; } }
+
+      .ds-empty { padding: 24px 16px; text-align: center; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
+
+      .ds-detail { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; padding: 10px 12px 14px; gap: 10px; }
+      .ds-detail::-webkit-scrollbar { width: 8px; }
+      .ds-detail::-webkit-scrollbar-thumb { background: var(--dsw-alias-scrollbar-bg-l2, rgba(0,0,0,.15)); border-radius: 4px; }
+      .ds-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .ds-detail-head .ds-name { flex: 1 1 160px; min-width: 0; }
+      .ds-pill {
+        flex: none; display: inline-flex; align-items: center; gap: 5px;
+        padding: 2px 8px; border-radius: 999px; font-size: 10px; line-height: 16px;
+        background: var(--dsw-alias-fill-l1, rgba(0,0,0,.04));
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        font-variant-numeric: tabular-nums;
+      }
+      .ds-pill.ok { color: var(--dsw-alias-state-success-primary, #2f9e5e); }
+      .ds-pill.err { color: var(--dsw-alias-state-error-primary, #d64545); }
+      .ds-pill.warn { color: var(--dsw-alias-state-warn-primary, #c98a1c); }
+      .ds-pill.muted { color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
+
+      .ds-field { display: flex; flex-direction: column; gap: 3px; }
+      .ds-label { font-size: 10px; letter-spacing: .04em; text-transform: uppercase;
+        color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
+      .ds-hint { font-size: 10px; color: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); }
+      .ds-input, .ds-textarea {
+        width: 100%; padding: 5px 8px; font: inherit; color: inherit;
+        background: var(--dsw-alias-fill-l1, rgba(0,0,0,.03));
+        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.12));
+        border-radius: 7px; outline: none;
+        transition: border-color .12s ease-out, box-shadow .12s ease-out;
+      }
+      .ds-textarea { resize: vertical; font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 11px; line-height: 17px; min-height: 60px; }
+      .ds-input:focus, .ds-textarea:focus {
+        border-color: var(--dsw-alias-accent, #4d6bfe);
+        box-shadow: 0 0 0 3px var(--dsw-alias-accent-soft, rgba(77,107,254,.15));
+      }
+      .ds-input::placeholder, .ds-textarea::placeholder { color: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); }
+      .ds-seg {
+        display: inline-flex; border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.12));
+        border-radius: 999px; padding: 2px; gap: 2px;
+        background: var(--dsw-alias-fill-l1, rgba(0,0,0,.03)); align-self: flex-start;
+      }
+      .ds-seg button {
+        border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        padding: 2px 10px; border-radius: 999px; font: inherit; font-size: 11px; cursor: pointer;
+      }
+      .ds-seg button.active {
+        background: var(--dsw-alias-interactive-bg-active, rgba(0,0,0,.08));
+        color: var(--dsw-alias-label-primary, currentColor); font-weight: 500;
+      }
+
+      .ds-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+      .ds-btn {
+        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.12));
+        background: transparent; color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        padding: 4px 10px; border-radius: 7px; font: inherit; font-size: 11px; cursor: pointer;
+        transition: background .12s ease-out, color .12s ease-out;
+      }
+      .ds-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); color: var(--dsw-alias-label-primary, currentColor); }
+      .ds-btn:disabled { opacity: .4; cursor: default; }
+      .ds-btn.primary {
+        background: var(--dsw-alias-button-primary-fill, #4d6bfe);
+        border-color: transparent;
+        color: var(--dsw-alias-label-primary-foreground, #fff);
+      }
+      .ds-btn.primary:hover:not(:disabled) { filter: brightness(1.05); }
+      .ds-btn.danger { color: var(--dsw-alias-state-error-primary, #d64545); }
+      .ds-btn.ghost { border-color: transparent; padding: 2px 6px; }
+
+      .ds-notice { font-size: 11px; color: var(--dsw-alias-state-success-primary, #2f9e5e); }
+      .ds-error { font-size: 11px; color: var(--dsw-alias-state-error-primary, #d64545); }
+
+      .ds-log { display: flex; flex-direction: column; gap: 4px; min-height: 120px; }
+      .ds-log-head { display: flex; align-items: center; gap: 8px; }
+      .ds-log-title { flex: 1; font-size: 10px; letter-spacing: .04em; text-transform: uppercase;
+        color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
+      .ds-log-body {
+        margin: 0; padding: 8px 10px; flex: 1; min-height: 100px; max-height: 320px;
+        overflow: auto; white-space: pre-wrap; word-break: break-word;
+        font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 11px; line-height: 16px;
+        background: var(--dsw-alias-bg-base, rgba(0,0,0,.02));
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.08)); border-radius: 8px;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.7));
+      }
+      .ds-log-empty { padding: 14px; text-align: center; font-size: 11px;
+        color: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); }
+    `;
+
+    // -------------------------------------------------------------- components
+
+    function Dot({ status, kind }) {
+      const tone = toneOf(status, kind);
+      const pulse = status === "running" ? " ds-pulse" : "";
+      return h("span", { className: `ds-dot ${tone}${pulse}`, "aria-hidden": "true" });
+    }
+
+    function Pill({ run, kind, now, t }) {
+      const tone = toneOf(run && run.status, kind);
+      return h("span", { className: `ds-pill ${tone}`, role: "status" }, runSummary(t, run, kind, now));
+    }
+
+    function Field({ label, hint, children }) {
+      return h(
+        "label",
+        { className: "ds-field" },
+        h("span", { className: "ds-label" }, label),
+        children,
+        hint === undefined ? null : h("span", { className: "ds-hint" }, hint),
+      );
+    }
+
+    function Chevron({ collapsed }) {
+      return h(
+        "span",
+        { className: `ds-chevron${collapsed ? " collapsed" : ""}`, "aria-hidden": "true" },
+        h(
+          "svg",
+          { width: 10, height: 10, viewBox: "0 0 10 10", fill: "none" },
+          h("path", { d: "M2 3.5 L5 6.5 L8 3.5", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round" }),
+        ),
+      );
+    }
+
+    /** The library list: groups, rows, status dots. */
+    function ListPane({ scripts, runs, now, selectedId, collapsed, onToggleGroup, onSelect, t }) {
+      const groups = useMemo(() => {
+        const map = new Map();
+        for (const script of scripts) {
+          const key = script.group === "" ? "" : script.group;
+          if (!map.has(key)) map.set(key, []);
+          map.get(key).push(script);
+        }
+        for (const list of map.values()) list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+        return [...map.entries()];
+      }, [scripts]);
+
+      if (scripts.length === 0) {
+        return h("div", { className: "ds-list" }, h("div", { className: "ds-empty" }, t("emptyList")));
+      }
+
+      return h(
+        "div",
+        { className: "ds-list" },
+        groups.map(([group, list]) => {
+          const isCollapsed = collapsed.has(group);
+          return h(
+            "div",
+            { className: "ds-group", key: group === "" ? "__ungrouped" : group },
+            h(
+              "button",
+              { type: "button", className: "ds-group-head", onClick: () => onToggleGroup(group) },
+              h(Chevron, { collapsed: isCollapsed }),
+              h("span", { className: "ds-group-name" }, group === "" ? t("ungrouped") : group),
+              h("span", { className: "ds-group-count" }, list.length),
+            ),
+            isCollapsed
+              ? null
+              : list.map((script) =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      key: script.id,
+                      className: `ds-row${script.id === selectedId ? " selected" : ""}`,
+                      onClick: () => onSelect(script.id),
+                    },
+                    h(Dot, { status: runs[script.id] && runs[script.id].status, kind: script.kind }),
+                    h(
+                      "span",
+                      { className: "ds-row-main" },
+                      h("span", { className: "ds-row-name" }, script.name),
+                      h("span", { className: "ds-row-meta" }, t(script.kind)),
+                    ),
+                    h("span", { className: "ds-row-hint" }, rowHint(t, runs[script.id], script.kind, now)),
+                  ),
+                ),
+          );
+        }),
+      );
+    }
+
+    /** The log pane; fetches its own tail and stops polling when the run ends. */
+    function LogPane({ scriptId, run, t }) {
+      const [text, setText] = useState("");
+      const [error, setError] = useState(null);
+      const [stick, setStick] = useState(true);
+      const [copied, setCopied] = useState(false);
+      const preRef = useRef(null);
+
+      useEffect(() => {
+        setCopied(false);
+      }, [scriptId, run && run.id]);
+
+      useEffect(() => {
+        let alive = true;
+        setText("");
+        setError(null);
+        if (scriptId === null || run === null) return undefined;
+        const tick = async () => {
+          try {
+            const body = await readLog(scriptId, run.id);
+            if (!alive) return;
+            setText(body);
+            setError(null);
+          } catch (failure) {
+            if (alive) setError(messageOf(failure));
+          }
+        };
+        tick();
+        let timer;
+        if (run.status === "running") timer = setInterval(tick, POLL_LOG_MS);
+        return () => {
+          alive = false;
+          if (timer !== undefined) clearInterval(timer);
+        };
+      }, [scriptId, run && run.id, run && run.status]);
+
+      useEffect(() => {
+        const element = preRef.current;
+        if (element !== null && stick) element.scrollTop = element.scrollHeight;
+      }, [text, stick]);
+
+      const onScroll = () => {
+        const element = preRef.current;
+        if (element === null) return;
+        setStick(element.scrollTop + element.clientHeight >= element.scrollHeight - 24);
+      };
+
+      const copy = async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setCopied(true);
+        } catch {
+          setCopied(false);
+        }
+      };
+
+      return h(
+        "div",
+        { className: "ds-log" },
+        h(
+          "div",
+          { className: "ds-log-head" },
+          h("span", { className: "ds-log-title" }, t("logTitle")),
+          h(
+            "button",
+            { type: "button", className: "ds-btn ghost", onClick: copy, disabled: text === "" },
+            copied ? t("copied") : t("copyLog"),
+          ),
+        ),
+        error !== null
+          ? h("div", { className: "ds-error" }, error)
+          : run === null
+            ? h("div", { className: "ds-log-empty" }, t("logEmpty"))
+            : text === ""
+              ? h("div", { className: "ds-log-empty" }, t("loadingLog"))
+              : h("pre", { className: "ds-log-body", ref: preRef, onScroll }, text),
+      );
+    }
+
+    /** Detail form: fields, action row, log. */
+    function DetailPane({
+      creating,
+      draft,
+      setDraft,
+      dirty,
+      script,
+      run,
+      now,
+      t,
+      busy,
+      error,
+      notice,
+      confirmDelete,
+      onBack,
+      onSave,
+      onRunOp,
+      onDuplicate,
+      onDeleteRequest,
+      onDeleteConfirm,
+      onDeleteCancel,
+      logKey,
+    }) {
+      const isService = draft.kind === "service";
+      const running = run !== null && run.status === "running";
+      const canSave = (dirty || creating) && draft.name.trim() !== "" && draft.command.trim() !== "";
+      const update = (key) => (event) => setDraft({ ...draft, [key]: event.target.value });
+
+      return h(
+        "div",
+        { className: "ds-detail" },
+        h(
+          "div",
+          { className: "ds-detail-head" },
+          onBack === null
+            ? null
+            : h("button", { type: "button", className: "ds-btn ghost", onClick: onBack }, `← ${t("back")}`),
+          h("input", {
+            className: "ds-input ds-name",
+            value: draft.name,
+            placeholder: t("name"),
+            onChange: update("name"),
+            spellCheck: false,
+          }),
+          creating ? null : h(Pill, { run, kind: draft.kind, now, t }),
+        ),
+        error === null ? null : h("div", { className: "ds-error" }, error),
+        notice === null ? null : h("div", { className: "ds-notice" }, notice),
+        h(
+          "div",
+          { className: "ds-field" },
+          h("span", { className: "ds-label" }, t("kind")),
+          h(
+            "div",
+            { className: "ds-seg", role: "group" },
+            h(
+              "button",
+              { type: "button", className: draft.kind === "service" ? "active" : "", onClick: () => setDraft({ ...draft, kind: "service" }) },
+              t("service"),
+            ),
+            h(
+              "button",
+              { type: "button", className: draft.kind === "task" ? "active" : "", onClick: () => setDraft({ ...draft, kind: "task" }) },
+              t("task"),
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { className: "ds-field" },
+          h("span", { className: "ds-label" }, t("group")),
+          h("input", { className: "ds-input", value: draft.group, placeholder: t("group"), onChange: update("group"), spellCheck: false }),
+        ),
+        h(
+          Field,
+          { label: t("cwd"), hint: t("cwdHint") },
+          h("input", { className: "ds-input", value: draft.cwd, placeholder: "/", onChange: update("cwd"), spellCheck: false }),
+        ),
+        h(
+          Field,
+          { label: t("env"), hint: t("envHint") },
+          h("textarea", {
+            className: "ds-textarea",
+            value: draft.envText,
+            onChange: update("envText"),
+            spellCheck: false,
+            rows: 3,
+          }),
+        ),
+        h(
+          Field,
+          { label: t("command") },
+          h("textarea", {
+            className: "ds-textarea",
+            value: draft.command,
+            onChange: update("command"),
+            spellCheck: false,
+            rows: 5,
+            placeholder: "ssh -N -L 8080:127.0.0.1:8080 ws",
+          }),
+        ),
+        h(
+          "div",
+          { className: "ds-actions" },
+          isService
+            ? [
+                h(
+                  "button",
+                  { type: "button", className: "ds-btn primary", disabled: busy || running || creating, onClick: () => onRunOp("start"), key: "start" },
+                  t("start"),
+                ),
+                h(
+                  "button",
+                  { type: "button", className: "ds-btn", disabled: busy || !running, onClick: () => onRunOp("stop"), key: "stop" },
+                  t("stop"),
+                ),
+                h(
+                  "button",
+                  { type: "button", className: "ds-btn", disabled: busy || creating, onClick: () => onRunOp("restart"), key: "restart" },
+                  t("restart"),
+                ),
+              ]
+            : h(
+                "button",
+                { type: "button", className: "ds-btn primary", disabled: busy || running || creating, onClick: () => onRunOp("start") },
+                t("run"),
+              ),
+          h("span", { style: { flex: 1 } }),
+          h("button", { type: "button", className: "ds-btn", disabled: busy || !canSave, onClick: onSave }, t("save")),
+          h(
+            "button",
+            { type: "button", className: "ds-btn", disabled: busy || creating, onClick: onDuplicate },
+            t("copy"),
+          ),
+          confirmDelete
+            ? [
+                h("button", { type: "button", className: "ds-btn danger", disabled: busy, onClick: onDeleteConfirm, key: "yes" }, t("confirmDelete")),
+                h("button", { type: "button", className: "ds-btn", disabled: busy, onClick: onDeleteCancel, key: "no" }, t("cancel")),
+              ]
+            : h("button", { type: "button", className: "ds-btn danger", disabled: busy || creating, onClick: onDeleteRequest }, t("delete")),
+        ),
+        h(LogPane, { scriptId: creating ? null : script === null ? null : script.id, run, t, key: logKey }),
+      );
+    }
+
+    // ------------------------------------------------------------------- panel
+
+    function ScriptsPanel() {
+      const t = useT();
+      const [snap, setSnap] = useState({ scripts: [], runs: {}, now: Date.now() });
+      const [loadError, setLoadError] = useState(null);
+      const [selectedId, setSelectedId] = useState(null);
+      const [creating, setCreating] = useState(false);
+      const [draft, setDraft] = useState(emptyDraft);
+      const [dirty, setDirty] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState(null);
+      const [notice, setNotice] = useState(null);
+      const [confirmDelete, setConfirmDelete] = useState(false);
+      const [collapsed, setCollapsed] = useState(() => new Set());
+      const [wide, setWide] = useState(false);
+      const [now, setNow] = useState(Date.now());
+      const rootRef = useRef(null);
+      const aliveRef = useRef(true);
+
+      const refresh = useCallback(async () => {
+        try {
+          const next = await readState();
+          if (!aliveRef.current) return;
+          setSnap(next);
+          setLoadError(null);
+        } catch (failure) {
+          if (aliveRef.current) setLoadError(messageOf(failure));
+        }
+      }, []);
+
+      useEffect(() => {
+        aliveRef.current = true;
+        refresh();
+        const timer = setInterval(refresh, POLL_STATE_MS);
+        return () => {
+          aliveRef.current = false;
+          clearInterval(timer);
+        };
+      }, [refresh]);
+
+      useEffect(() => {
+        const timer = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(timer);
+      }, []);
+
+      useEffect(() => {
+        const element = rootRef.current;
+        if (element === null) return undefined;
+        const observer = new ResizeObserver((entries) => {
+          const entry = entries[0];
+          if (entry !== undefined) setWide(entry.contentRect.width >= TWO_COLUMN_MIN_WIDTH);
+        });
+        observer.observe(element);
+        return () => observer.disconnect();
+      }, []);
+
+      const selected = creating ? null : snap.scripts.find((script) => script.id === selectedId) || null;
+
+      // A refreshed record must not stomp edits the user is making.
+      useEffect(() => {
+        if (creating || dirty || selected === null) return;
+        setDraft(toDraft(selected));
+      }, [creating, dirty, selected === null ? null : selected.id, selected === null ? null : selected.updatedAt]);
+
+      const run = selectedId === null ? null : snap.runs[selectedId] || null;
+
+      const act = useCallback(
+        async (payload) => {
+          setBusy(true);
+          setError(null);
+          setNotice(null);
+          try {
+            const result = await postAction(payload);
+            if (payload.op === "create" && result.script !== undefined) {
+              setSelectedId(result.script.id);
+              setCreating(false);
+              setDirty(false);
+            } else if (payload.op === "duplicate" && result.script !== undefined) {
+              setSelectedId(result.script.id);
+              setCreating(false);
+              setDirty(false);
+            } else if (payload.op === "delete") {
+              setSelectedId(null);
+              setCreating(false);
+              setDirty(false);
+              setNotice(t("deleted"));
+            } else if (payload.op === "update") {
+              setNotice(t("saved"));
+            } else if (payload.op === "start") {
+              setNotice(t("started"));
+            } else if (payload.op === "stop") {
+              setNotice(t("stopped"));
+            }
+            await refresh();
+          } catch (failure) {
+            setError(messageOf(failure));
+          } finally {
+            setBusy(false);
+          }
+        },
+        [refresh, t],
+      );
+
+      const startCreate = () => {
+        setCreating(true);
+        setSelectedId(null);
+        setDraft(emptyDraft());
+        setDirty(false);
+        setError(null);
+        setNotice(null);
+        setConfirmDelete(false);
+      };
+
+      const select = (id) => {
+        setSelectedId(id);
+        setCreating(false);
+        setError(null);
+        setNotice(null);
+        setConfirmDelete(false);
+        setDirty(false);
+      };
+
+      const back = () => {
+        setSelectedId(null);
+        setCreating(false);
+        setDirty(false);
+        setConfirmDelete(false);
+        setError(null);
+        setNotice(null);
+      };
+
+      const save = () => {
+        if (draft.name.trim() === "" || draft.command.trim() === "") {
+          setError(t("requiredFields"));
+          return;
+        }
+        if (creating) act({ op: "create", script: draftPayload(draft) });
+        else act({ op: "update", id: selectedId, patch: draftPayload(draft) });
+      };
+
+      const runOp = (op) => {
+        if (selectedId === null) return;
+        if (dirty) {
+          setError(t("saveFirst"));
+          return;
+        }
+        act({ op, id: selectedId });
+      };
+
+      const duplicate = () => {
+        if (selectedId === null) return;
+        act({ op: "duplicate", id: selectedId });
+      };
+
+      const toggleGroup = (group) => {
+        setCollapsed((previous) => {
+          const next = new Set(previous);
+          if (next.has(group)) next.delete(group);
+          else next.add(group);
+          return next;
+        });
+      };
+
+      const detailVisible = selectedId !== null || creating;
+      const twoColumn = wide;
+
+      return h(
+        "div",
+        { className: "ds-root", ref: rootRef },
+        h("style", null, CSS),
+        h(
+          "div",
+          { className: "ds-head" },
+          h("span", { className: "ds-title" }, t("tabTitle")),
+          h("button", { type: "button", className: "ds-btn primary", onClick: startCreate }, `+ ${t("newScript")}`),
+        ),
+        loadError !== null && snap.scripts.length === 0
+          ? h(
+              "div",
+              { className: "ds-empty" },
+              h("div", null, fill(t("loadFailed"), { message: loadError })),
+              h(
+                "button",
+                { type: "button", className: "ds-btn", style: { marginTop: 8 }, onClick: refresh },
+                t("retry"),
+              ),
+            )
+          : h(
+              "div",
+              { className: `ds-body${twoColumn ? " ds-two-column" : ""}` },
+              twoColumn || !detailVisible
+                ? h(ListPane, {
+                    scripts: snap.scripts,
+                    runs: snap.runs,
+                    now,
+                    selectedId,
+                    collapsed,
+                    onToggleGroup: toggleGroup,
+                    onSelect: select,
+                    t,
+                  })
+                : null,
+              twoColumn || detailVisible
+                ? detailVisible
+                  ? h(DetailPane, {
+                      creating,
+                      draft,
+                      setDraft: (value) => {
+                        setDraft(value);
+                        setDirty(true);
+                        setError(null);
+                        setNotice(null);
+                      },
+                      dirty,
+                      script: selected,
+                      run,
+                      now,
+                      t,
+                      busy,
+                      error,
+                      notice,
+                      confirmDelete,
+                      onBack: twoColumn ? null : back,
+                      onSave: save,
+                      onRunOp: runOp,
+                      onDuplicate: duplicate,
+                      onDeleteRequest: () => setConfirmDelete(true),
+                      onDeleteConfirm: () => {
+                        setConfirmDelete(false);
+                        act({ op: "delete", id: selectedId });
+                      },
+                      onDeleteCancel: () => setConfirmDelete(false),
+                      logKey: creating ? "new" : selectedId,
+                    })
+                  : h("div", { className: "ds-detail" }, h("div", { className: "ds-empty" }, t("selectOne")))
+                : null,
+            ),
+      );
+    }
+
+    /** The tab's 24 px glyph in the sidebar guide page. */
+    function ScriptsGlyph({ size = 16 }) {
+      return h(
+        "svg",
+        { width: size, height: size, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" },
+        h("path", { d: "M3 4.5 L6.5 8 L3 11.5", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round" }),
+        h("path", { d: "M8.5 12 H13", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" }),
+      );
+    }
+
     return {
       inject: ["slots", "sidebarRight", "sidebarRightTabs", "locale"],
-      apply() {},
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, DICTS), "dsh-scripts: dictionaries");
+        ctx.effect(() => {
+          translate = ctx.locale.bind(NS);
+          const off = ctx.locale.subscribe(() => {
+            for (const listener of localeListeners) listener();
+          });
+          return () => {
+            off();
+            translate = (key) => key;
+          };
+        }, "dsh-scripts: locale binding");
+        ctx.effect(() =>
+          ctx.sidebarRightTabs.register({
+            id: TAB_ID,
+            kind: TAB_KIND,
+            title: () => translate("tabTitle"),
+            guide: [
+              {
+                id: "dsh-scripts-panel",
+                order: 64,
+                title: () => translate("guideTitle"),
+                description: () => translate("guideDescription"),
+                icon: ScriptsGlyph,
+              },
+            ],
+          }),
+        );
+        ctx.effect(() =>
+          ctx.slots.inject("sidebar.right.pane.tab", () =>
+            ctx.slots.register({ name: "sidebar.right.pane.tab", key: TAB_ID }, ScriptsPanel),
+          ),
+        );
+      },
     };
   },
 });
