@@ -73,18 +73,16 @@ window.__ModuleLoader__.load({
         loadFailed: "加载失败：{message}",
         retry: "重试",
         requiredFields: "名称和命令都是必填项",
-        duplicateName: "同分组下已有同名脚本",
         saveFirst: "先保存再运行",
-        runningHint: "运行中…",
         deleted: "已删除",
         saved: "已保存",
         started: "已启动",
-        stopped: "已停止",
+        stopping: "正在停止…",
+        loading: "加载中…",
+        logNoOutput: "本次运行没有输出",
+        logUnavailable: "日志暂不可用",
         nothingToShow: "暂无",
         ungrouped: "未分组",
-        lastRun: "上次运行",
-        uptime: "已运行 {duration}",
-        took: "耗时 {duration}",
       },
       en: {
         tabTitle: "Scripts",
@@ -128,18 +126,16 @@ window.__ModuleLoader__.load({
         loadFailed: "Load failed: {message}",
         retry: "Retry",
         requiredFields: "Name and command are required",
-        duplicateName: "A script with this name already exists in this group",
         saveFirst: "Save it before running",
-        runningHint: "Running…",
         deleted: "Deleted",
         saved: "Saved",
         started: "Started",
-        stopped: "Stopped",
+        stopping: "Stopping…",
+        loading: "Loading…",
+        logNoOutput: "No output for this run",
+        logUnavailable: "Log unavailable right now",
         nothingToShow: "—",
         ungrouped: "Ungrouped",
-        lastRun: "Last run",
-        uptime: "Running for {duration}",
-        took: "Took {duration}",
       },
     };
 
@@ -183,7 +179,9 @@ window.__ModuleLoader__.load({
       } catch {
         // non-JSON error body: keep the status line
       }
-      return new Error(message);
+      const error = new Error(message);
+      error.status = response.status;
+      return error;
     }
 
     function readState() {
@@ -252,7 +250,8 @@ window.__ModuleLoader__.load({
       if (run.exitCode !== null && run.exitCode !== undefined && run.exitCode !== 0) {
         return fill(t("exitCode"), { code: run.exitCode });
       }
-      return formatDuration(runDuration(run, now));
+      const statusKey = `status${run.status[0].toUpperCase()}${run.status.slice(1)}`;
+      return `${t(statusKey)} · ${formatDuration(runDuration(run, now))}`;
     }
 
     /** Status pill text: state + duration + exit code. */
@@ -368,7 +367,7 @@ window.__ModuleLoader__.load({
       .ds-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
       .ds-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .ds-row-meta { font-size: 10px; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
-      .ds-row-hint { flex: none; font-size: 10px; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); font-variant-numeric: tabular-nums; }
+      .ds-row-hint { flex: none; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); font-variant-numeric: tabular-nums; }
 
       .ds-dot {
         flex: none; width: 7px; height: 7px; border-radius: 50%;
@@ -388,7 +387,7 @@ window.__ModuleLoader__.load({
 
       .ds-empty { padding: 24px 16px; text-align: center; color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45)); }
 
-      .ds-detail { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; padding: 10px 12px 14px; gap: 10px; }
+      .ds-detail { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; padding: 10px 12px 14px; gap: 10px; }
       .ds-detail::-webkit-scrollbar { width: 8px; }
       .ds-detail::-webkit-scrollbar-thumb { background: var(--dsw-alias-scrollbar-bg-l2, rgba(0,0,0,.15)); border-radius: 4px; }
       .ds-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -509,7 +508,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The library list: groups, rows, status dots. */
-    function ListPane({ scripts, runs, now, selectedId, collapsed, onToggleGroup, onSelect, t }) {
+    function ListPane({ loaded, scripts, runs, now, selectedId, collapsed, onToggleGroup, onSelect, t }) {
       const groups = useMemo(() => {
         const map = new Map();
         for (const script of scripts) {
@@ -521,6 +520,9 @@ window.__ModuleLoader__.load({
         return [...map.entries()];
       }, [scripts]);
 
+      if (!loaded) {
+        return h("div", { className: "ds-list" }, h("div", { className: "ds-empty" }, t("loading")));
+      }
       if (scripts.length === 0) {
         return h("div", { className: "ds-list" }, h("div", { className: "ds-empty" }, t("emptyList")));
       }
@@ -535,7 +537,12 @@ window.__ModuleLoader__.load({
             { className: "ds-group", key: group === "" ? "__ungrouped" : group },
             h(
               "button",
-              { type: "button", className: "ds-group-head", onClick: () => onToggleGroup(group) },
+              {
+                type: "button",
+                className: "ds-group-head",
+                "aria-expanded": !isCollapsed,
+                onClick: () => onToggleGroup(group),
+              },
               h(Chevron, { collapsed: isCollapsed }),
               h("span", { className: "ds-group-name" }, group === "" ? t("ungrouped") : group),
               h("span", { className: "ds-group-count" }, list.length),
@@ -569,6 +576,7 @@ window.__ModuleLoader__.load({
     /** The log pane; fetches its own tail and stops polling when the run ends. */
     function LogPane({ scriptId, run, t }) {
       const [text, setText] = useState("");
+      const [loaded, setLoaded] = useState(false);
       const [error, setError] = useState(null);
       const [stick, setStick] = useState(true);
       const [copied, setCopied] = useState(false);
@@ -581,16 +589,27 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let alive = true;
         setText("");
+        setLoaded(false);
         setError(null);
         if (scriptId === null || run === null) return undefined;
         const tick = async () => {
+          if (document.visibilityState === "hidden") return;
           try {
             const body = await readLog(scriptId, run.id);
             if (!alive) return;
             setText(body);
+            setLoaded(true);
             setError(null);
           } catch (failure) {
-            if (alive) setError(messageOf(failure));
+            if (!alive) return;
+            // A run whose log file is gone is not an error worth shouting about.
+            if (failure && failure.status === 404) {
+              setText("");
+              setLoaded(true);
+              setError(null);
+              return;
+            }
+            setError(`${t("logUnavailable")} · ${messageOf(failure)}`);
           }
         };
         tick();
@@ -639,9 +658,11 @@ window.__ModuleLoader__.load({
           ? h("div", { className: "ds-error" }, error)
           : run === null
             ? h("div", { className: "ds-log-empty" }, t("logEmpty"))
-            : text === ""
+            : !loaded
               ? h("div", { className: "ds-log-empty" }, t("loadingLog"))
-              : h("pre", { className: "ds-log-body", ref: preRef, onScroll }, text),
+              : text === ""
+                ? h("div", { className: "ds-log-empty" }, t("logNoOutput"))
+                : h("pre", { className: "ds-log-body", ref: preRef, onScroll }, text),
       );
     }
 
@@ -686,13 +707,18 @@ window.__ModuleLoader__.load({
             className: "ds-input ds-name",
             value: draft.name,
             placeholder: t("name"),
+            "aria-label": t("name"),
             onChange: update("name"),
             spellCheck: false,
           }),
           creating ? null : h(Pill, { run, kind: draft.kind, now, t }),
         ),
         error === null ? null : h("div", { className: "ds-error" }, error),
-        notice === null ? null : h("div", { className: "ds-notice" }, notice),
+        notice !== null
+          ? h("div", { className: "ds-notice" }, notice)
+          : stopping
+            ? h("div", { className: "ds-notice" }, t("stopping"))
+            : null,
         h(
           "div",
           { className: "ds-field" },
@@ -702,12 +728,24 @@ window.__ModuleLoader__.load({
             { className: "ds-seg", role: "group" },
             h(
               "button",
-              { type: "button", className: draft.kind === "service" ? "active" : "", onClick: () => setDraft({ ...draft, kind: "service" }) },
+              {
+                type: "button",
+                className: draft.kind === "service" ? "active" : "",
+                "aria-pressed": draft.kind === "service",
+                disabled: running,
+                onClick: () => setDraft({ ...draft, kind: "service" }),
+              },
               t("service"),
             ),
             h(
               "button",
-              { type: "button", className: draft.kind === "task" ? "active" : "", onClick: () => setDraft({ ...draft, kind: "task" }) },
+              {
+                type: "button",
+                className: draft.kind === "task" ? "active" : "",
+                "aria-pressed": draft.kind === "task",
+                disabled: running,
+                onClick: () => setDraft({ ...draft, kind: "task" }),
+              },
               t("task"),
             ),
           ),
@@ -796,6 +834,7 @@ window.__ModuleLoader__.load({
       const t = useT();
       const [snap, setSnap] = useState({ scripts: [], runs: {}, now: Date.now() });
       const [loadError, setLoadError] = useState(null);
+      const [loaded, setLoaded] = useState(false);
       const [selectedId, setSelectedId] = useState(null);
       const [creating, setCreating] = useState(false);
       const [draft, setDraft] = useState(emptyDraft);
@@ -804,27 +843,43 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null);
       const [notice, setNotice] = useState(null);
       const [confirmDelete, setConfirmDelete] = useState(false);
+      const [stopping, setStopping] = useState(false);
+      /** Unsaved drafts, keyed by script id, so switching rows keeps them. */
+      const draftsRef = useRef(new Map());
       const [collapsed, setCollapsed] = useState(() => new Set());
       const [wide, setWide] = useState(false);
       const [now, setNow] = useState(Date.now());
       const rootRef = useRef(null);
       const aliveRef = useRef(true);
 
+      const inFlightRef = useRef(false);
       const refresh = useCallback(async () => {
+        // A slow host must not stack requests: one state read at a time.
+        if (inFlightRef.current) return;
+        inFlightRef.current = true;
         try {
           const next = await readState();
           if (!aliveRef.current) return;
-          setSnap(next);
+          setSnap({
+            scripts: Array.isArray(next.scripts) ? next.scripts : [],
+            runs: next.runs !== null && typeof next.runs === "object" ? next.runs : {},
+            now: typeof next.now === "number" ? next.now : Date.now(),
+          });
+          setLoaded(true);
           setLoadError(null);
         } catch (failure) {
           if (aliveRef.current) setLoadError(messageOf(failure));
+        } finally {
+          inFlightRef.current = false;
         }
       }, []);
 
       useEffect(() => {
         aliveRef.current = true;
         refresh();
-        const timer = setInterval(refresh, POLL_STATE_MS);
+        const timer = setInterval(() => {
+          if (document.visibilityState !== "hidden") refresh();
+        }, POLL_STATE_MS);
         return () => {
           aliveRef.current = false;
           clearInterval(timer);
@@ -832,7 +887,9 @@ window.__ModuleLoader__.load({
       }, [refresh]);
 
       useEffect(() => {
-        const timer = setInterval(() => setNow(Date.now()), 1000);
+        const timer = setInterval(() => {
+          if (document.visibilityState !== "hidden") setNow(Date.now());
+        }, 1000);
         return () => clearInterval(timer);
       }, []);
 
@@ -855,6 +912,12 @@ window.__ModuleLoader__.load({
         setDraft(toDraft(selected));
       }, [creating, dirty, selected === null ? null : selected.id, selected === null ? null : selected.updatedAt]);
 
+      // Deleted by another tab (or by the tool): drop the stale selection.
+      useEffect(() => {
+        if (creating || !loaded || selectedId === null) return;
+        if (!snap.scripts.some((script) => script.id === selectedId)) setSelectedId(null);
+      }, [creating, loaded, selectedId, snap.scripts]);
+
       const run = selectedId === null ? null : snap.runs[selectedId] || null;
 
       const act = useCallback(
@@ -868,6 +931,7 @@ window.__ModuleLoader__.load({
               setSelectedId(result.script.id);
               setCreating(false);
               setDirty(false);
+              setNotice(t("saved"));
             } else if (payload.op === "duplicate" && result.script !== undefined) {
               setSelectedId(result.script.id);
               setCreating(false);
@@ -878,11 +942,13 @@ window.__ModuleLoader__.load({
               setDirty(false);
               setNotice(t("deleted"));
             } else if (payload.op === "update") {
+              setDirty(false);
+              draftsRef.current.delete(payload.id);
               setNotice(t("saved"));
             } else if (payload.op === "start") {
               setNotice(t("started"));
             } else if (payload.op === "stop") {
-              setNotice(t("stopped"));
+              setStopping(true);
             }
             await refresh();
           } catch (failure) {
@@ -905,12 +971,23 @@ window.__ModuleLoader__.load({
       };
 
       const select = (id) => {
+        const previous = selectedId;
+        if (previous !== null && dirty) draftsRef.current.set(previous, { draft, dirty: true });
+        const cached = draftsRef.current.get(id);
         setSelectedId(id);
         setCreating(false);
         setError(null);
         setNotice(null);
         setConfirmDelete(false);
-        setDirty(false);
+        if (cached !== undefined) {
+          setDraft(cached.draft);
+          setDirty(cached.dirty);
+        } else {
+          const script = snap.scripts.find((value) => value.id === id);
+          setDraft(script === undefined ? emptyDraft() : toDraft(script));
+          setDirty(false);
+        }
+        setStopping(false);
       };
 
       const back = () => {
@@ -954,13 +1031,18 @@ window.__ModuleLoader__.load({
         });
       };
 
+      // "Stopping…" is true only while the run is still running.
+      useEffect(() => {
+        if (!stopping) return;
+        if (run === null || run.status !== "running") setStopping(false);
+      }, [stopping, run]);
+
       const detailVisible = selectedId !== null || creating;
       const twoColumn = wide;
 
       return h(
         "div",
         { className: "ds-root", ref: rootRef },
-        h("style", null, CSS),
         h(
           "div",
           { className: "ds-head" },
@@ -983,6 +1065,7 @@ window.__ModuleLoader__.load({
               { className: `ds-body${twoColumn ? " ds-two-column" : ""}` },
               twoColumn || !detailVisible
                 ? h(ListPane, {
+                    loaded,
                     scripts: snap.scripts,
                     runs: snap.runs,
                     now,
@@ -1032,10 +1115,10 @@ window.__ModuleLoader__.load({
     }
 
     /** The tab's 24 px glyph in the sidebar guide page. */
-    function ScriptsGlyph({ size = 16 }) {
+    function ScriptsGlyph({ size = 16, className }) {
       return h(
         "svg",
-        { width: size, height: size, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" },
+        { width: size, height: size, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true", className },
         h("path", { d: "M3 4.5 L6.5 8 L3 11.5", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round" }),
         h("path", { d: "M8.5 12 H13", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" }),
       );
@@ -1044,6 +1127,13 @@ window.__ModuleLoader__.load({
     return {
       inject: ["slots", "sidebarRight", "sidebarRightTabs", "locale"],
       apply(ctx) {
+        ctx.effect(() => {
+          const tag = document.createElement("style");
+          tag.dataset.dshScripts = "";
+          tag.textContent = CSS;
+          document.head.appendChild(tag);
+          return () => tag.remove();
+        }, "dsh-scripts: styles");
         ctx.effect(() => ctx.locale.register(NS, DICTS), "dsh-scripts: dictionaries");
         ctx.effect(() => {
           translate = ctx.locale.bind(NS);
