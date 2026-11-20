@@ -335,31 +335,41 @@ export function apply(ctx) {
         },
       },
       output: {
-        // One permissive object: the payload differs per action (`scripts`,
-        // `run`, `log`, …), and the renderer hands the model readable JSON.
-        schema: { type: 'object', additionalProperties: true },
-        render: (_args, value) => [
-          { type: 'text', text: JSON.stringify(value, null, 2) },
-        ],
+        // `text` carries the action payload as JSON: one fixed shape keeps the
+        // result schema inside the supported subset, and the renderer hands the
+        // model exactly that text.
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            text: { type: 'string' },
+          },
+          required: ['ok', 'text'],
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{ type: 'text', text: value.text }],
       },
       async execute(args) {
         await ready
         const action = String(args?.action ?? '')
+        /** Wrap one payload so both success and failure keep the fixed shape. */
+        const answer = (value) => ({ ok: true, text: JSON.stringify(value, null, 2) })
+        const failure = (message) => ({ ok: false, text: JSON.stringify({ ok: false, message }, null, 2) })
         if (action === 'list') {
-          return { ok: true, scripts: state.scripts, runs: { ...state.runs, ...liveRuns(supervisor) } }
+          return answer({ scripts: state.scripts, runs: { ...state.runs, ...liveRuns(supervisor) } })
         }
         if (action === 'get') {
           const script = findScript(String(args.id ?? ''))
-          if (script === undefined) return { ok: false, message: 'script not found' }
-          return { ok: true, script, run: currentRun(script.id) ?? undefined }
+          if (script === undefined) return failure('script not found')
+          return answer({ script, run: currentRun(script.id) ?? undefined })
         }
         if (action === 'logs') {
           const script = findScript(String(args.id ?? ''))
-          if (script === undefined) return { ok: false, message: 'script not found' }
+          if (script === undefined) return failure('script not found')
           const run = currentRun(script.id)
-          if (run === null) return { ok: false, message: 'this script has never run' }
+          if (run === null) return failure('this script has never run')
           const log = await supervisor.readTail(run, args.tail)
-          return { ok: true, script, run, log }
+          return answer({ script, run, log })
         }
         /** @type {Record<string, unknown>} */
         const payload =
@@ -384,9 +394,9 @@ export function apply(ctx) {
               : { op: action, id: args.id }
         const result = await performAction(payload)
         if (result.status >= 400) {
-          return { ok: false, message: result.body?.message ?? result.body?.error ?? 'request failed' }
+          return failure(result.body?.message ?? result.body?.error ?? 'request failed')
         }
-        return { ok: true, ...result.body }
+        return answer(result.body)
       },
     }
   }
