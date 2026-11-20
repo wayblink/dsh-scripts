@@ -14,7 +14,7 @@
  * @module dsh-scripts
  */
 
-import { mkdir } from 'node:fs/promises'
+import { appendFile, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -32,6 +32,7 @@ const BASE = '/api/dsh-scripts'
 const ROUTE_STATE = `${BASE}/state`
 const ROUTE_ACTION = `${BASE}/action`
 const ROUTE_LOGS = `${BASE}/logs`
+const ROUTE_DIAG = `${BASE}/diag`
 /** Largest accepted POST body (a script command is small; logs are GETs). */
 const MAX_BODY_BYTES = 256 * 1024
 const KINDS = ['service', 'task']
@@ -120,6 +121,30 @@ export function apply(ctx) {
       }),
     'dsh-scripts: action route',
   )
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: ROUTE_DIAG,
+        handler: guardRoute(async (request, response) => {
+          const payload = await readJsonBody(request)
+          await appendDiag(payload)
+          sendJson(response, 200, { ok: true })
+        }),
+      }),
+    'dsh-scripts: client diag route',
+  )
+
+  /** Append one client-side failure report (best effort, never throws to caller). */
+  async function appendDiag(payload) {
+    const line = JSON.stringify({
+      at: new Date().toISOString(),
+      ...payload,
+    })
+    await mkdir(join(home, 'dsh-scripts'), { recursive: true })
+    await appendFile(join(home, 'dsh-scripts', 'client-errors.log'), `${line}\n`).catch(() => undefined)
+  }
 
   ctx.effect(
     () =>

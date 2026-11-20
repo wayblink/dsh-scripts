@@ -320,8 +320,10 @@ window.__ModuleLoader__.load({
       .ds-root {
         display: flex;
         flex-direction: column;
+        flex: 1 1 auto;
         height: 100%;
         min-height: 0;
+        overflow: hidden;
         color: var(--dsw-alias-label-primary, currentColor);
         background: var(--dsw-alias-bg-layer-1, transparent);
         font-size: 12px;
@@ -828,6 +830,80 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // -------------------------------------------------------------- diagnostics
+
+    /** Post one diagnostic line to the Host (best effort, never throws). */
+    function reportClientEvent(payload) {
+      try {
+        void fetch(`${BASE}/diag`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-dsh-scripts-write": "1" },
+          credentials: "same-origin",
+          body: JSON.stringify(payload),
+        }).catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+
+    /** Report a client-side failure to the Host (survives the console). */
+    function reportClientError(error, detail) {
+      try {
+        reportClientEvent({
+          kind: "error",
+          message: error instanceof Error ? error.message : String(error),
+          stack: error instanceof Error ? String(error.stack ?? "") : "",
+          componentStack: typeof detail === "string" ? detail : "",
+          url: typeof location === "object" ? String(location.href) : "",
+        });
+      } catch {
+        // A reporter that throws is worse than no reporter.
+      }
+    }
+
+    /** Catches render/effect failures so the pane shows the reason instead of white. */
+    class PanelBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { error: null };
+      }
+
+      static getDerivedStateFromError(error) {
+        return { error };
+      }
+
+      componentDidCatch(error, info) {
+        reportClientError(error, info && info.componentStack);
+      }
+
+      render() {
+        if (this.state.error !== null) {
+          const error = this.state.error;
+          return h(
+            "pre",
+            {
+              style: {
+                padding: "12px",
+                margin: "0",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                color: "var(--dsw-alias-state-error-primary, #d64545)",
+                fontSize: "11px",
+                lineHeight: "16px",
+              },
+            },
+            String((error && error.stack) || error),
+          );
+        }
+        return this.props.children;
+      }
+    }
+
+    /** Registered slot component: the boundary wraps the real panel. */
+    function ScriptsPanelRoot(props) {
+      return h(PanelBoundary, null, h(ScriptsPanel, props));
+    }
+
     // ------------------------------------------------------------------- panel
 
     function ScriptsPanel() {
@@ -851,6 +927,11 @@ window.__ModuleLoader__.load({
       const [now, setNow] = useState(Date.now());
       const rootRef = useRef(null);
       const aliveRef = useRef(true);
+
+      // Breadcrumb: distinguishes "never rendered" from "rendered then crashed".
+      useEffect(() => {
+        reportClientEvent({ kind: "mount", message: "dsh-scripts panel mounted" });
+      }, []);
 
       const inFlightRef = useRef(false);
       const refresh = useCallback(async () => {
@@ -1134,6 +1215,22 @@ window.__ModuleLoader__.load({
           document.head.appendChild(tag);
           return () => tag.remove();
         }, "dsh-scripts: styles");
+        ctx.effect(() => {
+          const onError = (event) => {
+            const error = event && event.error ? event.error : new Error(event && event.message ? event.message : "unknown error");
+            reportClientError(error, "window.error");
+          };
+          const onRejection = (event) => {
+            const reason = event && "reason" in event ? event.reason : "unhandled rejection";
+            reportClientError(reason instanceof Error ? reason : new Error(String(reason)), "unhandledrejection");
+          };
+          window.addEventListener("error", onError);
+          window.addEventListener("unhandledrejection", onRejection);
+          return () => {
+            window.removeEventListener("error", onError);
+            window.removeEventListener("unhandledrejection", onRejection);
+          };
+        }, "dsh-scripts: global error reporting");
         ctx.effect(() => ctx.locale.register(NS, DICTS), "dsh-scripts: dictionaries");
         ctx.effect(() => {
           translate = ctx.locale.bind(NS);
@@ -1163,7 +1260,7 @@ window.__ModuleLoader__.load({
         );
         ctx.effect(() =>
           ctx.slots.inject("sidebar.right.pane.tab", () =>
-            ctx.slots.register({ name: "sidebar.right.pane.tab", key: TAB_ID }, ScriptsPanel),
+            ctx.slots.register({ name: "sidebar.right.pane.tab", key: TAB_ID }, ScriptsPanelRoot),
           ),
         );
       },
