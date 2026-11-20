@@ -1,15 +1,16 @@
 /**
- * Real-React render check for the registered pane component.
+ * Real-React render checks for the pane component and its inner views.
  *
  * Loads `client.js` the way the browser does (a stub `window.__ModuleLoader__`),
- * applies it against a stub client context, then renders the registered pane
- * component with real `react` + `react-dom/server`. That exercises the actual
- * component tree (hooks, `h()` calls, the error boundary's children) instead of
- * a stub.
+ * applies it against a stub client context, then renders with real `react` +
+ * `react-dom/server`. The plain pane render catches wiring errors; the
+ * standalone DetailPane/ListPane renders cover the branches the browser harness
+ * found broken before (an undefined identifier only reachable after selecting a
+ * script).
  *
  * React is not a dependency of this plugin, so the test looks for a copy on this
- * machine and SKIPS (with a message) when none is found: a missing React is not
- * a product failure.
+ * machine and SKIPS when none is found: a missing React is not a product
+ * failure.
  *
  * Run with `node --test scripts/react-render.mjs`.
  */
@@ -38,15 +39,9 @@ function loadReact() {
   return null
 }
 
-test('client pane renders with real React', async (t) => {
-  const react = loadReact()
-  if (react === null) {
-    t.skip('no react/react-dom install found (set DSH_SCRIPTS_REACT to a react-dom package.json)')
-    return
-  }
-  const { React, renderToString } = react
+/** Load the client module and apply it against a stub context. */
+async function loadApp(React) {
   const source = await readFile(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
-
   let loaded
   const windowStub = {
     addEventListener: () => undefined,
@@ -96,6 +91,8 @@ test('client pane renders with real React', async (t) => {
   })
 
   let panel
+  /** @type {any} */
+  let internals
   const ctx = {
     effect: (fn) => {
       const dispose = fn()
@@ -113,9 +110,99 @@ test('client pane renders with real React', async (t) => {
     sidebarRight: { openTab: () => undefined },
   }
   app.apply(ctx)
+  internals = app.__internals
   assert.ok(panel, 'pane component registered')
+  assert.ok(internals, 'test seam exposed')
+  return { panel, internals }
+}
 
+test('client pane renders with real React', async (t) => {
+  const react = loadReact()
+  if (react === null) {
+    t.skip('no react/react-dom install found (set DSH_SCRIPTS_REACT to a react-dom package.json)')
+    return
+  }
+  const { React, renderToString } = react
+  const { panel } = await loadApp(React)
   const html = renderToString(React.createElement(panel, {}))
   assert.match(html, /ds-root/, 'panel root rendered')
   assert.match(html, /ds-head|ds-list|ds-empty/, 'panel chrome rendered')
+})
+
+test('detail and list views render standalone (no undefined identifiers)', async (t) => {
+  const react = loadReact()
+  if (react === null) {
+    t.skip('no react/react-dom install found (set DSH_SCRIPTS_REACT to a react-dom package.json)')
+    return
+  }
+  const { React, renderToString } = react
+  const { internals } = await loadApp(React)
+  const now = Date.now()
+  const script = {
+    id: 's_1',
+    name: 'svc',
+    kind: 'service',
+    group: 'g',
+    cwd: '',
+    env: { A: '1' },
+    command: 'exec ssh -N -L 8080:127.0.0.1:8080 ws',
+    createdAt: '',
+    updatedAt: '',
+  }
+  const draft = { name: 'svc', kind: 'service', group: 'g', cwd: '', envText: 'A=1', command: script.command }
+  const base = {
+    creating: false,
+    draft,
+    setDraft: () => undefined,
+    dirty: false,
+    script,
+    now,
+    t: (key) => key,
+    busy: false,
+    error: null,
+    notice: null,
+    confirmDelete: false,
+    onBack: null,
+    onSave: () => undefined,
+    onRunOp: () => undefined,
+    onDuplicate: () => undefined,
+    onDeleteRequest: () => undefined,
+    onDeleteConfirm: () => undefined,
+    onDeleteCancel: () => undefined,
+    logKey: 's_1',
+  }
+
+  const idle = renderToString(React.createElement(internals.DetailPane, { ...base, run: null }))
+  assert.match(idle, /8080:127\.0\.0\.1:8080/, 'command is rendered')
+  assert.match(idle, /logEmpty/, 'empty log state rendered')
+
+  const run = {
+    id: 'r_1',
+    scriptId: 's_1',
+    status: 'running',
+    startedAt: now - 5_000,
+    endedAt: null,
+    exitCode: null,
+    signal: null,
+    logPath: '/tmp/x.log',
+    truncated: false,
+  }
+  const running = renderToString(React.createElement(internals.DetailPane, { ...base, run }))
+  assert.match(running, /statusRunning/, 'running pill rendered')
+
+  const list = renderToString(
+    React.createElement(internals.ListPane, {
+      loaded: true,
+      scripts: [script],
+      runs: { s_1: run },
+      now,
+      selectedId: null,
+      collapsed: new Set(),
+      onToggleGroup: () => undefined,
+      onSelect: () => undefined,
+      t: (key) => key,
+    }),
+  )
+  assert.match(list, /svc/, 'row name rendered')
+  assert.match(list, /ds-dot ok/, 'running service gets the ok dot')
 })

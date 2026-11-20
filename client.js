@@ -716,11 +716,7 @@ window.__ModuleLoader__.load({
           creating ? null : h(Pill, { run, kind: draft.kind, now, t }),
         ),
         error === null ? null : h("div", { className: "ds-error" }, error),
-        notice !== null
-          ? h("div", { className: "ds-notice" }, notice)
-          : stopping
-            ? h("div", { className: "ds-notice" }, t("stopping"))
-            : null,
+        notice === null ? null : h("div", { className: "ds-notice" }, notice),
         h(
           "div",
           { className: "ds-field" },
@@ -1175,7 +1171,7 @@ window.__ModuleLoader__.load({
                       t,
                       busy,
                       error,
-                      notice,
+                      notice: notice !== null ? notice : stopping ? t("stopping") : null,
                       confirmDelete,
                       onBack: twoColumn ? null : back,
                       onSave: save,
@@ -1207,6 +1203,8 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ["slots", "sidebarRight", "sidebarRightTabs", "locale"],
+      /** Headless-test seam: components rendered directly by scripts/react-render.mjs. */
+      __internals: { PanelBoundary, ScriptsPanel, DetailPane, ListPane, LogPane },
       apply(ctx) {
         ctx.effect(() => {
           const tag = document.createElement("style");

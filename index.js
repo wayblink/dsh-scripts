@@ -14,7 +14,7 @@
  * @module dsh-scripts
  */
 
-import { appendFile, mkdir } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -138,12 +138,13 @@ export function apply(ctx) {
 
   /** Append one client-side failure report (best effort, never throws to caller). */
   async function appendDiag(payload) {
-    const line = JSON.stringify({
-      at: new Date().toISOString(),
-      ...payload,
-    })
+    const file = join(home, 'dsh-scripts', 'client-errors.log')
+    const line = `${JSON.stringify({ at: new Date().toISOString(), ...payload })}\n`
     await mkdir(join(home, 'dsh-scripts'), { recursive: true })
-    await appendFile(join(home, 'dsh-scripts', 'client-errors.log'), `${line}\n`).catch(() => undefined)
+    // Keep the diagnostic file small: diagnostics must never become a disk issue.
+    const existing = await readFile(file, 'utf8').catch(() => '')
+    const next = (existing.length > 256_000 ? existing.slice(existing.length - 128_000) : existing) + line
+    await writeFile(file, next).catch(() => undefined)
   }
 
   ctx.effect(
