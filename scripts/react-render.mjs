@@ -194,15 +194,23 @@ test('detail and list views render standalone (no undefined identifiers)', async
     React.createElement(internals.ListPane, {
       loaded: true,
       scripts: [script],
+      groups: ['g', 'empty-group'],
       runs: { s_1: run },
       now,
       selectedId: null,
       collapsed: new Set(),
       onToggleGroup: () => undefined,
       onSelect: () => undefined,
+      onCreateGroup: async () => true,
+      onReorderGroup: () => undefined,
+      onMoveScript: () => undefined,
       t: (key) => key,
     }),
   )
   assert.match(list, /svc/, 'row name rendered')
   assert.match(list, /ds-dot ok/, 'running service gets the ok dot')
+  assert.match(list, /ds-newgroup/, 'new-group row rendered')
+  assert.match(list, /empty-group/, 'empty named group rendered')
+  assert.match(list, /emptyGroup/, 'empty group hint rendered')
+  assert.ok(list.indexOf('svc') < list.indexOf('empty-group'), 'library order follows state.groups')
 })

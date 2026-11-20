@@ -36,6 +36,11 @@ window.__ModuleLoader__.load({
         guideTitle: "脚本",
         guideDescription: "服务与任务：服务有状态灯与启停，任务跑一次并保留退出码和日志。",
         newScript: "新建",
+        newGroup: "新分组",
+        newGroupPlaceholder: "新分组名",
+        createGroup: "创建",
+        emptyGroup: "空分组",
+        dropHere: "放到这里",
         back: "返回",
         name: "名称",
         kind: "类型",
@@ -89,6 +94,11 @@ window.__ModuleLoader__.load({
         guideTitle: "Scripts",
         guideDescription: "Services with status lights and start/stop, and one-off tasks that keep their exit code and log.",
         newScript: "New",
+        newGroup: "New group",
+        newGroupPlaceholder: "Group name",
+        createGroup: "Create",
+        emptyGroup: "Empty group",
+        dropHere: "Drop here",
         back: "Back",
         name: "Name",
         kind: "Type",
@@ -342,6 +352,20 @@ window.__ModuleLoader__.load({
       .ds-body.ds-two-column > .ds-list { flex: 0 0 240px; border-right: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.08)); }
       .ds-body.ds-two-column > .ds-detail { flex: 1 1 auto; min-width: 0; }
       .ds-list { overflow-y: auto; padding: 6px; min-height: 0; }
+      .ds-newgroup { display: flex; gap: 6px; padding: 2px 2px 6px; }
+      .ds-newgroup input {
+        flex: 1; min-width: 0; box-sizing: border-box;
+        background: var(--dsw-alias-fill-l1, rgba(0,0,0,.03));
+        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.12));
+        border-radius: 7px; padding: 3px 8px; font: inherit; font-size: 11px; color: inherit; outline: none;
+      }
+      .ds-newgroup input:focus { border-color: var(--dsw-alias-accent, #4d6bfe); }
+      .ds-group-head.ds-dragging, .ds-row.ds-dragging { opacity: .45; }
+      .ds-group-head.ds-dragover {
+        background: var(--dsw-alias-accent-soft, rgba(77,107,254,.15));
+        outline: 1px dashed var(--dsw-alias-accent, #4d6bfe);
+      }
+      .ds-group-empty { padding: 2px 10px 6px; font-size: 10px; color: var(--dsw-alias-label-dimmed, rgba(0,0,0,.3)); }
       .ds-list::-webkit-scrollbar { width: 8px; }
       .ds-list::-webkit-scrollbar-thumb { background: var(--dsw-alias-scrollbar-bg-l2, rgba(0,0,0,.15)); border-radius: 4px; }
 
@@ -509,69 +533,187 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /** The library list: groups, rows, status dots. */
-    function ListPane({ loaded, scripts, runs, now, selectedId, collapsed, onToggleGroup, onSelect, t }) {
-      const groups = useMemo(() => {
+    /** The library list: ordered group sections, new-group row, drag & drop. */
+    function ListPane({
+      loaded,
+      scripts,
+      groups,
+      runs,
+      now,
+      selectedId,
+      collapsed,
+      onToggleGroup,
+      onSelect,
+      onCreateGroup,
+      onReorderGroup,
+      onMoveScript,
+      t,
+    }) {
+      const [groupName, setGroupName] = useState("");
+      const [dragging, setDragging] = useState(null);
+      const [dropTarget, setDropTarget] = useState(null);
+      const draggedRef = useRef(null);
+      const suppressClickRef = useRef(false);
+
+      /** Named groups in library order, plus any group only a script knows. */
+      const ordered = useMemo(() => {
+        const list = Array.isArray(groups) ? [...groups] : [];
+        for (const script of scripts) {
+          if (script.group !== "" && !list.includes(script.group)) list.push(script.group);
+        }
+        return list;
+      }, [groups, scripts]);
+
+      const byGroup = useMemo(() => {
         const map = new Map();
         for (const script of scripts) {
-          const key = script.group === "" ? "" : script.group;
-          if (!map.has(key)) map.set(key, []);
-          map.get(key).push(script);
+          if (!map.has(script.group)) map.set(script.group, []);
+          map.get(script.group).push(script);
         }
         for (const list of map.values()) list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
-        return [...map.entries()];
+        return map;
       }, [scripts]);
 
       if (!loaded) {
         return h("div", { className: "ds-list" }, h("div", { className: "ds-empty" }, t("loading")));
       }
-      if (scripts.length === 0) {
-        return h("div", { className: "ds-list" }, h("div", { className: "ds-empty" }, t("emptyList")));
-      }
+
+      const submitGroup = async (event) => {
+        event.preventDefault();
+        const name = groupName.trim();
+        if (name === "") return;
+        const created = await onCreateGroup(name);
+        if (created) setGroupName("");
+      };
+
+      const startDrag = (payload) => (event) => {
+        draggedRef.current = payload;
+        suppressClickRef.current = true;
+        setDragging(payload);
+        try {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", payload.kind);
+        } catch {
+          // dataTransfer is unavailable in some synthetic events
+        }
+      };
+
+      const endDrag = () => {
+        draggedRef.current = null;
+        setDragging(null);
+        setDropTarget(null);
+        // A click fires right after a drag in some browsers; ignore it.
+        setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      };
+
+      const overGroup = (name) => (event) => {
+        if (draggedRef.current === null || name === "") return;
+        event.preventDefault();
+        setDropTarget(name);
+      };
+
+      const dropOnGroup = (name) => (event) => {
+        event.preventDefault();
+        const payload = draggedRef.current;
+        endDrag();
+        if (payload === null || name === "") return;
+        if (payload.kind === "group") onReorderGroup(payload.name, name);
+        else onMoveScript(payload.id, name);
+      };
+
+      const renderRow = (script) => {
+        const run = runs[script.id];
+        const isDragging = dragging !== null && dragging.kind === "script" && dragging.id === script.id;
+        return h(
+          "button",
+          {
+            type: "button",
+            key: script.id,
+            className: `ds-row${script.id === selectedId ? " selected" : ""}${isDragging ? " ds-dragging" : ""}`,
+            draggable: true,
+            onDragStart: startDrag({ kind: "script", id: script.id }),
+            onDragEnd: endDrag,
+            onClick: () => {
+              if (!suppressClickRef.current) onSelect(script.id);
+            },
+          },
+          h(Dot, { status: run && run.status, kind: script.kind }),
+          h(
+            "span",
+            { className: "ds-row-main" },
+            h("span", { className: "ds-row-name" }, script.name),
+            h("span", { className: "ds-row-meta" }, t(script.kind)),
+          ),
+          h("span", { className: "ds-row-hint" }, rowHint(t, run, script.kind, now)),
+        );
+      };
+
+      const renderGroupHead = (group, count, collapsedState) => {
+        const canDrag = group !== "";
+        const isDragging = dragging !== null && dragging.kind === "group" && dragging.name === group;
+        return h(
+          "div",
+          {
+            className: `ds-group-head${isDragging ? " ds-dragging" : ""}${dropTarget === group ? " ds-dragover" : ""}`,
+            role: "button",
+            tabIndex: 0,
+            "aria-expanded": !collapsedState,
+            draggable: canDrag,
+            onDragStart: canDrag ? startDrag({ kind: "group", name: group }) : undefined,
+            onDragEnd: endDrag,
+            onDragOver: overGroup(group),
+            onDrop: dropOnGroup(group),
+            onClick: () => onToggleGroup(group),
+            onKeyDown: (event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onToggleGroup(group);
+              }
+            },
+          },
+          h(Chevron, { collapsed: collapsedState }),
+          h("span", { className: "ds-group-name" }, group === "" ? t("ungrouped") : group),
+          h("span", { className: "ds-group-count" }, count),
+        );
+      };
+
+      const ungrouped = byGroup.get("") ?? [];
+      const emptyHint = h("div", { className: "ds-group-empty" }, t("emptyGroup"));
 
       return h(
         "div",
         { className: "ds-list" },
-        groups.map(([group, list]) => {
+        h(
+          "form",
+          { className: "ds-newgroup", onSubmit: submitGroup },
+          h("input", {
+            value: groupName,
+            placeholder: t("newGroupPlaceholder"),
+            "aria-label": t("newGroup"),
+            onChange: (event) => setGroupName(event.target.value),
+          }),
+          h("button", { type: "submit", className: "ds-btn", disabled: groupName.trim() === "" }, t("createGroup")),
+        ),
+        ordered.map((group) => {
+          const list = byGroup.get(group) ?? [];
           const isCollapsed = collapsed.has(group);
           return h(
             "div",
             { className: "ds-group", key: group === "" ? "__ungrouped" : group },
-            h(
-              "button",
-              {
-                type: "button",
-                className: "ds-group-head",
-                "aria-expanded": !isCollapsed,
-                onClick: () => onToggleGroup(group),
-              },
-              h(Chevron, { collapsed: isCollapsed }),
-              h("span", { className: "ds-group-name" }, group === "" ? t("ungrouped") : group),
-              h("span", { className: "ds-group-count" }, list.length),
-            ),
-            isCollapsed
-              ? null
-              : list.map((script) =>
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      key: script.id,
-                      className: `ds-row${script.id === selectedId ? " selected" : ""}`,
-                      onClick: () => onSelect(script.id),
-                    },
-                    h(Dot, { status: runs[script.id] && runs[script.id].status, kind: script.kind }),
-                    h(
-                      "span",
-                      { className: "ds-row-main" },
-                      h("span", { className: "ds-row-name" }, script.name),
-                      h("span", { className: "ds-row-meta" }, t(script.kind)),
-                    ),
-                    h("span", { className: "ds-row-hint" }, rowHint(t, runs[script.id], script.kind, now)),
-                  ),
-                ),
+            renderGroupHead(group, list.length, isCollapsed),
+            isCollapsed ? null : list.length === 0 ? emptyHint : list.map(renderRow),
           );
         }),
+        ungrouped.length === 0
+          ? null
+          : h(
+              "div",
+              { className: "ds-group", key: "__ungrouped" },
+              renderGroupHead("", ungrouped.length, collapsed.has("")),
+              collapsed.has("") ? null : ungrouped.map(renderRow),
+            ),
       );
     }
 
@@ -904,7 +1046,7 @@ window.__ModuleLoader__.load({
 
     function ScriptsPanel() {
       const t = useT();
-      const [snap, setSnap] = useState({ scripts: [], runs: {}, now: Date.now() });
+      const [snap, setSnap] = useState({ scripts: [], groups: [], runs: {}, now: Date.now() });
       const [loadError, setLoadError] = useState(null);
       const [loaded, setLoaded] = useState(false);
       const [selectedId, setSelectedId] = useState(null);
@@ -939,6 +1081,7 @@ window.__ModuleLoader__.load({
           if (!aliveRef.current) return;
           setSnap({
             scripts: Array.isArray(next.scripts) ? next.scripts : [],
+            groups: Array.isArray(next.groups) ? next.groups : [],
             runs: next.runs !== null && typeof next.runs === "object" ? next.runs : {},
             now: typeof next.now === "number" ? next.now : Date.now(),
           });
@@ -1028,13 +1171,45 @@ window.__ModuleLoader__.load({
               setStopping(true);
             }
             await refresh();
+            return true;
           } catch (failure) {
             setError(messageOf(failure));
+            return false;
           } finally {
             setBusy(false);
           }
         },
         [refresh, t],
+      );
+
+      /** Create an empty group; resolves true when the host accepted it. */
+      const createGroup = useCallback(
+        async (name) => {
+          return act({ op: "createGroup", name });
+        },
+        [act],
+      );
+
+      /** Move `dragged` before `target` in the library order. */
+      const reorderGroup = useCallback(
+        (dragged, target) => {
+          if (dragged === target) return;
+          const order = (snap.groups ?? []).filter((group) => group !== dragged);
+          const index = order.indexOf(target);
+          if (index < 0) return;
+          order.splice(index, 0, dragged);
+          if (order.join("\u0000") === (snap.groups ?? []).join("\u0000")) return;
+          void act({ op: "reorderGroups", names: order });
+        },
+        [act, snap.groups],
+      );
+
+      /** Put one script into another group (the host keeps the group list in sync). */
+      const moveScript = useCallback(
+        (id, group) => {
+          void act({ op: "update", id, patch: { group } });
+        },
+        [act],
       );
 
       const startCreate = () => {
@@ -1144,12 +1319,16 @@ window.__ModuleLoader__.load({
                 ? h(ListPane, {
                     loaded,
                     scripts: snap.scripts,
+                    groups: snap.groups,
                     runs: snap.runs,
                     now,
                     selectedId,
                     collapsed,
                     onToggleGroup: toggleGroup,
                     onSelect: select,
+                    onCreateGroup: createGroup,
+                    onReorderGroup: reorderGroup,
+                    onMoveScript: moveScript,
                     t,
                   })
                 : null,

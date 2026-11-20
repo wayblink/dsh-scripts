@@ -72,6 +72,7 @@ export function apply(ctx) {
       state.migratedLegacy = true
       if (imported > 0) await writeStore(storePath, state)
     }
+    if (syncGroups()) await writeStore(storePath, state)
     await mkdir(logsRoot, { recursive: true })
   })
 
@@ -98,6 +99,7 @@ export function apply(ctx) {
           await ready
           sendJson(response, 200, {
             scripts: state.scripts,
+            groups: state.groups,
             runs: { ...state.runs, ...liveRuns(supervisor) },
             migratedLegacy: state.migratedLegacy,
             now: Date.now(),
@@ -195,6 +197,23 @@ export function apply(ctx) {
     }, 'dsh-scripts: script_manager tool')
   })
 
+  /** Add a script's group to the ordered library list when it is new. */
+  function ensureGroup(name) {
+    if (typeof name !== 'string' || name === '') return false
+    if (state.groups.includes(name)) return false
+    state.groups.push(name)
+    return true
+  }
+
+  /** Append every script group that predates the ordered list. */
+  function syncGroups() {
+    let changed = false
+    for (const script of state.scripts) {
+      if (ensureGroup(script.group)) changed = true
+    }
+    return changed
+  }
+
   /** The live run, else the last finished run, else the persisted one. */
   function currentRun(scriptId) {
     return supervisor.getRun(scriptId) ?? state.runs[scriptId] ?? null
@@ -219,6 +238,7 @@ export function apply(ctx) {
       updatedAt: new Date().toISOString(),
     }
     state.scripts.push(script)
+    ensureGroup(script.group)
     return script
   }
 
@@ -234,6 +254,7 @@ export function apply(ctx) {
       else if (key === 'env') script.env = normalizeEnv(patch.env)
     }
     script.updatedAt = new Date().toISOString()
+    ensureGroup(script.group)
     return script
   }
 
@@ -264,6 +285,26 @@ export function apply(ctx) {
       const script = createScript(/** @type {Record<string, unknown>} */ (payload.script))
       await persist()
       return { status: 200, body: { script } }
+    }
+    if (op === 'createGroup') {
+      const name = requireText(payload.name, 'name', 60)
+      if (state.groups.some((group) => group === name)) throw fail('duplicate_group', `group ${JSON.stringify(name)} already exists`)
+      state.groups.push(name)
+      await persist()
+      return { status: 200, body: { groups: state.groups } }
+    }
+    if (op === 'reorderGroups') {
+      const names = Array.isArray(payload.names) ? payload.names.filter((value) => typeof value === 'string') : []
+      const known = new Set(state.groups)
+      for (const name of names) {
+        if (!known.has(name)) throw fail('unknown_group', `group ${JSON.stringify(name)} does not exist`)
+      }
+      // Requested order first, then any group the caller did not mention.
+      const ordered = names.filter((name, index) => names.indexOf(name) === index)
+      for (const name of state.groups) if (!ordered.includes(name)) ordered.push(name)
+      state.groups = ordered
+      await persist()
+      return { status: 200, body: { groups: state.groups } }
     }
     if (op === 'importLegacy') {
       const imported = await importLegacy(state, home)

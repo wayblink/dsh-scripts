@@ -187,3 +187,29 @@ test('routes: writes require the panel header; unknown scripts 404', async () =>
     await harness.close()
   }
 })
+
+test('groups: create, reorder, and auto-append when a script names a new group', async () => {
+  const harness = await startHarness()
+  try {
+    const created = await (await harness.post({ op: 'createGroup', name: '运维' })).json()
+    assert.deepEqual(created.groups, ['隧道', '运维'])
+
+    const duplicate = await harness.post({ op: 'createGroup', name: '运维' })
+    assert.equal(duplicate.status, 400)
+    assert.equal((await duplicate.json()).error, 'duplicate_group')
+
+    const moved = await (await harness.post({ op: 'reorderGroups', names: ['运维', '隧道'] })).json()
+    assert.deepEqual(moved.groups, ['运维', '隧道'])
+
+    const unknown = await harness.post({ op: 'reorderGroups', names: ['不存在'] })
+    assert.equal(unknown.status, 400)
+
+    // A script that names a fresh group pulls that group into the library list.
+    const script = await (await harness.post({ op: 'create', script: { name: 'svc', kind: 'service', group: '新组', command: 'true' } })).json()
+    const state = await (await fetch(`${harness.base}/state`)).json()
+    assert.ok(state.groups.includes('新组'), 'new script group appears in state.groups')
+    assert.equal(state.scripts.find((value) => value.id === script.script.id).group, '新组')
+  } finally {
+    await harness.close()
+  }
+})

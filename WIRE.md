@@ -23,6 +23,7 @@ Base path: `/api/dsh-scripts`. Every response is `no-store`.
       "updatedAt": "2026-11-20T09:00:00.000Z"
     }
   ],
+  "groups": ["隧道", "服务"],
   "runs": {
     "s_1a2b3c4d": {
       "id": "r_9f8e7d6c",
@@ -43,6 +44,8 @@ Base path: `/api/dsh-scripts`. Every response is `no-store`.
 
 - `kind`: `"service"` (long-lived, supervised, has a status light) or `"task"`
   (runs once per start, ends in `succeeded` / `failed`).
+- `groups` is the ordered library list. It may contain empty groups (a group is
+  created before its first script) and always contains every script's group.
 - `runs` only contains scripts that have a run in this Host lifetime or whose
   last run was restored from the store; missing key = never ran.
 - `status`: `"running" | "succeeded" | "failed" | "stopped" | "canceled"`.
@@ -65,6 +68,8 @@ Body is one JSON object with `op`:
 | `{ "op": "stop", "id": string }` | `{ "run": Run }` |
 | `{ "op": "restart", "id": string }` | `{ "run": Run }` |
 | `{ "op": "importLegacy" }` | `{ "imported": number, "scripts": Script[] }` |
+| `{ "op": "createGroup", "name": string }` | `{ "groups": string[] }` |
+| `{ "op": "reorderGroups", "names": string[] }` | `{ "groups": string[] }` |
 
 - `start` on an already-running script is a no-op that returns the live run.
 - `stop` is asynchronous: it signals the process group and returns the run still
