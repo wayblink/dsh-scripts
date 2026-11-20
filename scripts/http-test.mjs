@@ -11,7 +11,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -146,6 +146,22 @@ test('routes: state imports legacy tasks, create/start/stop/logs work end to end
     assert.equal(run.status, 'succeeded')
     assert.equal(run.exitCode, 0)
     assert.match(await (await fetch(`${harness.base}/logs?id=${taskId}`)).text(), /task-hello/)
+  } finally {
+    await harness.close()
+  }
+})
+
+test('routes: the client diag endpoint records a line', async () => {
+  const harness = await startHarness()
+  try {
+    const response = await fetch(`${harness.base}/diag`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dsh-scripts-write': '1' },
+      body: JSON.stringify({ kind: 'mount', message: 'panel mounted' }),
+    })
+    assert.equal(response.status, 200)
+    const log = await readFile(join(harness.home, 'dsh-scripts', 'client-errors.log'), 'utf8')
+    assert.match(log, /panel mounted/)
   } finally {
     await harness.close()
   }
